@@ -10,8 +10,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [unshare, plain]
-        shard: [1, 2, 3, 4, 5, 6]
+        mode: [plain]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -32,6 +32,10 @@ jobs:
           curl -sSf https://s3.amazonaws.com/compiler-explorer/opt/gcc-5.4.0.tar.xz -o /tmp/gcc.tar.xz
           echo "d6275126add97ce5ecd0102755e4efaf9ff1c6cf21a0b071bba9d80897028ab8  /tmp/gcc.tar.xz" | sha256sum -c
           tar xf /tmp/gcc.tar.xz -C ~
+          mkdir -p ~/unpacked && tar xf /tmp/gcc.tar.xz -C ~/unpacked
+          sudo apt-get install -y -qq upx-ucl > /dev/null
+          find ~/unpacked/gcc-5.4.0 -type f -perm -u+x -exec sh -c 'upx -t -qq "$1" 2>/dev/null && upx -d -qq "$1"' _ {} \;
+          echo "still packed after upx -d: $(grep -rlc 'UPX!' ~/unpacked/gcc-5.4.0/bin ~/unpacked/gcc-5.4.0/libexec | wc -l)"
       - name: Machine
         run: |
           uname -r; nproc; grep -m1 'model name' /proc/cpuinfo; free -g | head -2
@@ -41,10 +45,13 @@ jobs:
       - name: Repeat the start of the real build
         run: |
           set +e
-          export PATH=$HOME/gcc-5.4.0/bin:$PATH
-          which gcc; gcc --version | head -1
           chmod -R a-w src/*
+          OLDPATH=$PATH
           for round in 1 2 3 4 5 6; do
+            # odd rounds use the packed gcc as CI does, even rounds the unpacked copy
+            if [ $((round % 2)) = 1 ]; then kind=packed; export PATH=$HOME/gcc-5.4.0/bin:$OLDPATH
+            else kind=unpacked; export PATH=$HOME/unpacked/gcc-5.4.0/bin:$OLDPATH; fi
+            echo "ROUND $round uses $kind gcc: $(which gcc)"
             rm -rf b; mkdir b; cd b
             if ! ../src/configure --enable-languages=rust --disable-bootstrap --enable-multilib > conf.log 2>&1; then
               echo "RESULT round=$round configure FAILED"; tail -5 conf.log; cd ..; continue
@@ -57,9 +64,9 @@ jobs:
               timeout 420 bash -c "make -Otarget -j $(nproc) > log 2>&1"
             fi
             rc=$?
-            if [ $rc = 124 ]; then echo "RESULT round=$round ok (still building after 7 min)"
+            if [ $rc = 124 ]; then echo "RESULT $kind round=$round ok (still building after 7 min)"
             else
-              echo "RESULT round=$round FAILED rc=$rc"
+              echo "RESULT $kind round=$round FAILED rc=$rc"
               grep -nE "Segmentation|core dumped|internal compiler error|Killed|Illegal|Bus error|signal|Error [0-9]" log | head -15
             fi
             sudo dmesg | grep -iE "segfault|trap|general protection|killed process|oom" | head -10 | sed 's/^/DMESG /'
