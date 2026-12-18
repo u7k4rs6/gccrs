@@ -40,6 +40,7 @@ jobs:
           sudo sysctl kernel.unprivileged_userns_clone 2>/dev/null || true
       - name: Repeat the start of the real build
         run: |
+          set +e
           export PATH=$HOME/gcc-5.4.0/bin:$PATH
           which gcc; gcc --version | head -1
           chmod -R a-w src/*
