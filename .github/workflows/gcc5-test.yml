@@ -4,49 +4,78 @@ on:
     branches: [ci-gcc5-test]
 permissions: {}
 jobs:
-  crash-test:
+  real-build:
     runs-on: ubuntu-22.04
-    timeout-minutes: 50
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        mode: [unshare, plain]
+        shard: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@v4
-      - name: Get the gcc 5.4 that gccrs CI uses, and an unpacked copy
+        with:
+          repository: Rust-GCC/gccrs
+          ref: master
+          fetch-depth: 1
+          path: src
+      - name: Install dependencies (same as the gccrs CI)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq automake autoconf libtool autogen bison flex libgmp3-dev libmpfr-dev \
+            libmpc-dev build-essential gcc-multilib g++-multilib dejagnu > /dev/null
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.72.0
+      - name: Get gcc 5.4 (same tarball as the gccrs CI)
         run: |
           curl -sSf https://s3.amazonaws.com/compiler-explorer/opt/gcc-5.4.0.tar.xz -o /tmp/gcc.tar.xz
           echo "d6275126add97ce5ecd0102755e4efaf9ff1c6cf21a0b071bba9d80897028ab8  /tmp/gcc.tar.xz" | sha256sum -c
-          mkdir -p ~/packed ~/unpacked
-          tar xf /tmp/gcc.tar.xz -C ~/packed
-          tar xf /tmp/gcc.tar.xz -C ~/unpacked
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq upx-ucl
-          find ~/unpacked/gcc-5.4.0/bin ~/unpacked/gcc-5.4.0/libexec -type f -exec sh -c 'upx -t -qq "$1" 2>/dev/null && upx -d -qq "$1"' _ {} \;
-          for d in packed unpacked; do echo "$d: $(head -c 4096 ~/$d/gcc-5.4.0/bin/gcc | grep -ac 'UPX!') $(~/$d/gcc-5.4.0/bin/gcc -dumpversion)"; done
-          gcc -O2 -w -o many many.c
+          tar xf /tmp/gcc.tar.xz -C ~
       - name: Machine
         run: |
-          uname -r; nproc; grep -m1 'model name' /proc/cpuinfo
-          sudo sysctl vm.mmap_rnd_bits kernel.randomize_va_space
-      - name: Run
+          uname -r; nproc; grep -m1 'model name' /proc/cpuinfo; free -g | head -2
+          mkdir -p /tmp/cores && chmod 1777 /tmp/cores
+          sudo sysctl -w kernel.core_pattern=/tmp/cores/core.%e.%p.%t
+          sudo sysctl kernel.unprivileged_userns_clone 2>/dev/null || true
+      - name: Repeat the start of the real build
         run: |
-          ulimit -c 0
-          BITS=$(sudo sysctl -n vm.mmap_rnd_bits)
-          P=~/packed/gcc-5.4.0/bin/gcc
-          U=~/unpacked/gcc-5.4.0/bin/gcc
-          go() {
-            label=$1; shift
-            for k in $(seq $(nproc)); do "$@" & done > out.txt
-            wait
-            awk -v L="$label" '{for(i=1;i<=NF;i++){split($i,a,"=");t[a[1]]+=a[2]}} END{print "RESULT " L ": runs=" t["runs"] " signals=" t["signals"] " failed=" t["failed"]}' out.txt
-          }
-          # repeat the round so a slow change in the machine can't favor one side
-          for round in 1 2 3; do
-            go "packed" ./many 10000 $P -dumpversion
-            go "unpacked" ./many 10000 $U -dumpversion
-            go "packed, no shuffling" setarch -R ./many 10000 $P -dumpversion
-            sudo sysctl -q vm.mmap_rnd_bits=28
-            go "packed, 28 bits" ./many 10000 $P -dumpversion
-            sudo sysctl -q vm.mmap_rnd_bits=$BITS
+          export PATH=$HOME/gcc-5.4.0/bin:$PATH
+          which gcc; gcc --version | head -1
+          chmod -R a-w src/*
+          for round in 1 2 3 4 5 6; do
+            rm -rf b; mkdir b; cd b
+            if ! ../src/configure --enable-languages=rust --disable-bootstrap --enable-multilib > conf.log 2>&1; then
+              echo "RESULT round=$round configure FAILED"; tail -5 conf.log; cd ..; continue
+            fi
+            sudo dmesg -C
+            ulimit -c unlimited
+            if [ "${{ matrix.mode }}" = unshare ]; then
+              timeout 420 unshare --net --ipc -r /bin/bash -c "ulimit -c unlimited; make -Otarget -j $(nproc) > log 2>&1"
+            else
+              timeout 420 bash -c "make -Otarget -j $(nproc) > log 2>&1"
+            fi
+            rc=$?
+            if [ $rc = 124 ]; then echo "RESULT round=$round ok (still building after 7 min)"
+            else
+              echo "RESULT round=$round FAILED rc=$rc"
+              grep -nE "Segmentation|core dumped|internal compiler error|Killed|Illegal|Bus error|signal|Error [0-9]" log | head -15
+            fi
+            sudo dmesg | grep -iE "segfault|trap|general protection|killed process|oom" | head -10 | sed 's/^/DMESG /'
+            cd ..
           done
+          ls -la /tmp/cores
+      - name: Keep core dumps and the binaries they came from
+        if: always()
+        run: |
+          if ls /tmp/cores/core.* > /dev/null 2>&1; then
+            mkdir -p keep; sudo cp /tmp/cores/core.* keep/; sudo chmod a+r keep/*
+            cp ~/gcc-5.4.0/bin/gcc ~/gcc-5.4.0/bin/g++ keep/
+            cp ~/gcc-5.4.0/libexec/gcc/x86_64-linux-gnu/5.4.0/cc1 ~/gcc-5.4.0/libexec/gcc/x86_64-linux-gnu/5.4.0/cc1plus keep/ 2>/dev/null || true
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cores-${{ matrix.mode }}-${{ matrix.shard }}
+          path: keep/
+          if-no-files-found: ignore
